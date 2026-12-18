@@ -168,6 +168,17 @@ print(' '.join(sorted(p for p in pods if p)))"); do
   tail -3 /workspace/orchestrator.log 2>/dev/null || true
   ;;
 
+track)  # track <name> [name...] — cat track STATUS.md(s) from the state
+  # dir's ABSOLUTE path (meta 10-08: kicks kept guessing relative
+  # .state paths, wasting calls on ENOENT + find).
+  shift
+  [ "$#" -ge 1 ] || { ls "$STATE_DIR/rl_docs/tracks"; exit 0; }
+  for t in "$@"; do
+    echo "===== $t ====="
+    cat "$STATE_DIR/rl_docs/tracks/$t/STATUS.md"
+  done
+  ;;
+
 board)  # board — one-screen refill digest: free slots, backlog count,
   # unverdicted ledger runs, and the LATEST journal heading per track
   # (journals are reverse-chron, top heading = newest state). Built at
@@ -257,7 +268,22 @@ try:
                  if l.strip()]
     if (log_lines and "IDLE: nothing runnable" in log_lines[-1]
             and not unverd and backlog == 0):
+        # FIX 2026-10-09 (meta): doc_compact rewrites RL_LOG nightly,
+        # bumping its mtime; t0 from mtime alone silently advances ~24h
+        # and masks watched-file changes (e.g. an operator TRUTHS edit)
+        # made between the last IDLE line and the compaction. Use the
+        # line's OWN stamp when parseable, the older of the two.
         t0 = rl_log.stat().st_mtime
+        m = re.match(r"- (\d\d)-(\d\d) (\d\d):(\d\d) ", log_lines[-1])
+        if m:
+            yr = time.localtime().tm_year
+            for y in (yr, yr - 1):
+                cand = time.mktime((y, int(m.group(1)), int(m.group(2)),
+                                    int(m.group(3)), int(m.group(4)),
+                                    0, 0, 0, -1))
+                if cand <= time.time() + 60:
+                    t0 = min(t0, cand)
+                    break
         watched = ([state / "OPERATOR_QUESTIONS.md",
                     state / "CURRENT_TRUTHS.md", state / "backlog.json",
                     state / "pending_evals.json",
@@ -688,7 +714,7 @@ chk = subprocess.run(["kubectl", "exec", pod, "--", "bash", "-c",
 print(chk.stdout.strip()[:500])
 subprocess.run(["bash", __import__("os").path.join(
     __import__("os").environ["HERE"], "ops.sh"), "evalpending", "add",
-    pod, report, label], check=True)
+    pod, report, label, run], check=True)
 print(f"# next cycle: uv run python -m rl_move.sim.gait_valid_rate "
       f"--report logs/ckpt_eval/{label}/report.json --report <parent_report> "
       f"# now EXIT the cycle; the watcher wakes on {label}")
@@ -762,7 +788,7 @@ chk = subprocess.run(["kubectl", "exec", pod, "--", "bash", "-c",
 print(chk.stdout.strip()[:500])
 subprocess.run(["bash", __import__("os").path.join(
     __import__("os").environ["HERE"], "ops.sh"), "evalpending", "add",
-    pod, report, label], check=True)
+    pod, report, label, run], check=True)
 print(f"# next cycle: read logs/ckpt_eval/{label}/gate_verdict.json "
       f"# now EXIT the cycle; the watcher wakes on {label}")
 EOF
@@ -1213,26 +1239,32 @@ print(f"# ops.sh evalpending add <pod> /workspace/prototype_sts3215/{out}/sessio
 EOF
   ;;
 
-evalpending)  # evalpending add <pod|local> <file> <label> | list — register a
-  # long on-pod OR controller-local eval/BC job. The watcher holds idle kicks
+evalpending)  # evalpending add <pod|local> <file> <label> [run] | list — register
+  # a long on-pod OR controller-local eval/BC job. The watcher holds idle kicks
   # while any entry is in flight and spawns a cycle the moment the file exists
   # (8h TTL). Register ANY slow detached eval this way instead of ps-polling it
   # (meta 09-24: one cycle burned 99 ps calls / $11 waiting on a local eval).
-  sub="${2:-list}"; pod="${3:-}"; file="${4:-}"; label="${5:-}"
+  # Pass [run] when the eval belongs to one run: the watcher then defers the
+  # wake while a live cycle has that run claimed, and `ops.sh verdict <run>`
+  # consumes the entry (meta 09-30: 3 no-op evalready cycles raced live claims).
+  sub="${2:-list}"; pod="${3:-}"; file="${4:-}"; label="${5:-}"; run="${6:-}"
   [ "$pod" = "local" ] && pod="hexapod-sweep-friction"
-  uv run python - "$sub" "$pod" "$file" "$label" <<'EOF'
+  uv run python - "$sub" "$pod" "$file" "$label" "$run" <<'EOF'
 import datetime, json, os, sys
-sub, pod, file, label = sys.argv[1:5]
+sub, pod, file, label, run = sys.argv[1:6]
 path = os.path.join(os.environ["STATE_DIR"], "pending_evals.json")
 try:
     entries = json.load(open(path))
 except (OSError, ValueError):
     entries = []
 if sub == "add":
-    assert pod and file and label, "usage: evalpending add <pod> <remote_file> <label>"
+    assert pod and file and label, "usage: evalpending add <pod> <remote_file> <label> [run]"
     entries = [e for e in entries if e.get("label") != label]
-    entries.append({"pod": pod, "file": file, "label": label,
-                    "added": datetime.datetime.now().isoformat(timespec="seconds")})
+    entry = {"pod": pod, "file": file, "label": label,
+             "added": datetime.datetime.now().isoformat(timespec="seconds")}
+    if run:
+        entry["run"] = run
+    entries.append(entry)
     json.dump(entries, open(path, "w"), indent=1)
     print(f"registered: {label} ({pod}:{file})")
 else:
@@ -1297,8 +1329,11 @@ testdiff)  # testdiff [pytest-q-log] — run rl_move/tests -m 'not slow' ONCE
   base="$PROTO/rl_move/tests/known_failures.txt"
   if [ -z "$log" ]; then
     log=$(mktemp /tmp/testdiff.XXXXXX.log)
-    echo "running full 'not slow' suite once -> $log"
-    (cd "$PROTO" && uv run pytest rl_move/tests/ -m "not slow" -q >"$log" 2>&1)
+    echo "running full 'not slow' suite once (parallel, ~5 min) -> $log"
+    (cd "$PROTO" && env OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+      timeout -k 30 1500 uv run pytest rl_move/tests/ -m "not slow" -q \
+      -n 32 --dist loadfile --ignore=rl_move/tests/test_metaagent_server.py \
+      >"$log" 2>&1)
   fi
   grep -Eo '^(FAILED|ERROR) [^ ]+' "$log" | awk '{print $2}' | sort -u > /tmp/testdiff.now
   { grep -v '^#' "$base" 2>/dev/null || :; } | sort -u > /tmp/testdiff.base
@@ -1538,12 +1573,26 @@ testfull)  # testfull [extra pytest args] — the full regression suite,
   # PARALLEL (meta 09-14: serial full-suite is >60 min and cycles ran it
   # 51x/24h inside sleep-poll loops; xdist -n 32 --dist loadfile runs it
   # in ~5 min, same tests, per-file grouping keeps fixture ordering).
+  # meta 10-01: run FOREGROUND (~5 min, one tool call). Output goes to a
+  # log; only failures + the summary print (one cycle background-polled
+  # the dot-stream with `tail -c 15000` 110x = ~1.6MB context, $17).
   shift
   # cap per-worker BLAS/OMP threads: 32 workers x default-128 threads
   # thrashes the box and the long-tail files dominate anyway
-  exec env OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+  tf_log="/tmp/testfull_$(date -u +%Y%m%dT%H%M%S).log"
+  # meta 10-02: hard 25-min cap -- a single hung xdist worker wedged a
+  # cycle into ~35 ps/sleep polling turns on 10-01; timeout kills the
+  # whole process group so stragglers can't outlive the call.
+  env OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+    timeout -k 30 1500 \
     uv run pytest rl_move/tests/ -q -n 32 --dist loadfile \
-    --ignore=rl_move/tests/test_metaagent_server.py "$@"
+    --ignore=rl_move/tests/test_metaagent_server.py "$@" >"$tf_log" 2>&1
+  tf_rc=$?
+  [ $tf_rc -eq 124 ] && echo "testfull: TIMED OUT at 25 min (straggler worker killed; see log)"
+  grep -E "^(FAILED|ERROR) " "$tf_log" | head -50
+  tail -15 "$tf_log"
+  echo "(full output: $tf_log)"
+  exit $tf_rc
   ;;
 
 logline)  # logline "text" — append ONE timestamped line to RL_LOG.md
@@ -1561,6 +1610,11 @@ logline)  # logline "text" — append ONE timestamped line to RL_LOG.md
     # Skip an exact duplicate of the newest line (09-23 meta: a re-run
     # verdict double-recorded the same correction at 05:57 and 05:58).
     new="$(echo "$text" | tr '\n' ' ')"
+    # meta 10-01: RL_LOG is a 1-line INDEX (lines averaged 473 chars,
+    # max 2068 -- essays). Detail belongs in the ledger verdict.
+    if [ "${#new}" -gt 700 ]; then
+      new="${new:0:700} ...[truncated at 700; detail goes in the ledger verdict]"
+    fi
     last="$(tail -1 "$STATE_DIR/RL_LOG.md" 2>/dev/null | cut -d' ' -f4-)"
     if [ "$last" = "$new" ]; then
       echo "(identical to newest RL_LOG line -- not appended again)"
@@ -1880,6 +1934,21 @@ verdict)  # verdict <run> <status> "<verdict text>" ["logline text"] —
   fi
   uv run python "$HERE/launch_run.py" update --run "$run" \
     --set "status=$st" --set "verdict=$text" || exit 1
+  # A verdict consumes the run's registered pending evals (meta 09-30):
+  # the decision they were for is now recorded — no evalready wake needed.
+  uv run python - "$run" <<'EOF' || true
+import json, os, sys
+run = sys.argv[1]
+path = os.path.join(os.environ["STATE_DIR"], "pending_evals.json")
+try:
+    entries = json.load(open(path))
+except (OSError, ValueError):
+    entries = []
+keep = [e for e in entries if e.get("run") != run]
+if len(keep) != len(entries):
+    json.dump(keep, open(path, "w"), indent=1)
+    print(f"(consumed {len(entries) - len(keep)} pending eval(s) for {run})")
+EOF
   bash "$0" wandbnote "$run" "$text" \
     || echo "(wandbnote failed — ledger verdict is recorded; continue)"
   if [ -z "$line" ]; then
@@ -2269,6 +2338,11 @@ index)  # index build|story <run>|lineage <run>|promising [--track t]|real [poli
   uv run python "$HERE/rl_index.py" "$@"
   ;;
 
+snapshot)  # snapshot <name> — commit/tag/push both checkouts + mirror state (snapshot.sh passthrough)
+  shift
+  exec bash "$HERE/snapshot.sh" "$@"
+  ;;
+
 compact)  # compact [--dry-run] — journal compaction (doc_compact.py) on the LIVE
   # state: CURRENT_TRUTHS / OPERATOR_QUESTIONS / RL_LOG / track STATUS keep
   # recent findings + rulings, older entries move to archive/doc_compaction_<date>/
@@ -2287,7 +2361,7 @@ compact)  # compact [--dry-run] — journal compaction (doc_compact.py) on the L
   sed -n '2,6p' "$0"
   echo "subcommands: review <run> (START HERE for triage) | report <run|json> |"
   echo "  index story <run> | index promising | index real [policy] | index build (joined campaign index) |"
-  echo "  compact [--dry-run] (archive stale journal entries on the controller; pauses+waits for cycles) |"
+  echo "  snapshot <name> (snapshot.sh passthrough) | compact [--dry-run] (archive stale journals; pauses+waits for cycles) |"
   echo "  status | census | triage [hours] | procs <pod> | trainlog <run> [n] |"
   echo "  entry <run> | wandb <run> | quarters <run> [key...] | pullckpt <run> | pushckpt <pod> <ckpt> |"
   echo "  podeval <run> [sfx] | rateprobe <run> [n] [sfx] [dr] [seed] (no-video own-pod rate probe + evalpending, then EXIT) | podbg <pod> <label> <done_file> -- <cmd> (ANY custom eval, detached+registered) | localbg <label> <done_file> -- <cmd> (same, on the controller — never sleep-poll a local job) | testdiff [log] (suite once vs known_failures.txt) | m5eval <run> [pod] | evalcmd <run> | evalcmdstress <run> | speedpanel <run> [pod] [pins] | speedretention <run> [pod] | drain | killrun <run> |"
