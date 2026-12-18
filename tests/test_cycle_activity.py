@@ -40,7 +40,6 @@ def cycle_files(monkeypatch, tmp_path):
     monkeypatch.setattr(mcp_server, "WATCHER_LOG", tmp_path / "watcher.log")
     monkeypatch.setattr(mcp_server, "PAUSE_FLAG", tmp_path / "PAUSE")
     monkeypatch.setattr(mcp_server, "OPERATOR_KICK_FILE", tmp_path / "KICK")
-    monkeypatch.setattr(mcp_server, "KICK_DIR", tmp_path / "kicks")
     monkeypatch.setattr(mcp_server, "_ledger", lambda: [])
     monkeypatch.setattr(status_server, "CYCLE_DIR", cycles)
     return proc, cycles, registry, original_registry
@@ -120,3 +119,52 @@ def test_missing_or_malformed_stat_is_not_a_missing_process(
     output = mcp_server.t_orchestrator_activity()
     assert "active cycles (1):" in output
     assert "## live " in output
+
+
+@pytest.mark.parametrize("auth", ["bearer", "api-key", "query", "dashboard"])
+def test_authenticated_kick_uses_operator_file_only(tmp_path, monkeypatch, auth):
+    kick = tmp_path / "KICK"
+    legacy = tmp_path / "llm_kicks" / "kick_old.json"
+    legacy.parent.mkdir()
+    legacy.write_text('{"focus":"old request"}')
+    monkeypatch.setenv("MCP_KICK_DIR", str(legacy.parent))
+    monkeypatch.setattr(mcp_server, "OPERATOR_KICK_FILE", kick)
+    monkeypatch.setattr(mcp_server, "AUTH_KEY", "test-mcp-key")
+    monkeypatch.setattr(mcp_server, "_kick_state_note", lambda: "")
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "kick_orchestrator",
+                                  "arguments": {"focus": "review yaw", "author": "operator"}}}).encode()
+    kwargs = {
+        "bearer": {"headers": {"Authorization": "Bearer test-mcp-key"}},
+        "api-key": {"headers": {"X-Api-Key": "test-mcp-key"}},
+        "query": {"query": "key=test-mcp-key"},
+        "dashboard": {"operator": True},
+    }[auth]
+    for _ in range(2):
+        status, _, response = mcp_server.handle_http("POST", body, **kwargs)
+        assert status == 200
+        assert not json.loads(response)["result"]["isError"]
+    assert kick.read_text().count("review yaw") == 2
+    assert "additional operator kick" in kick.read_text()
+    assert legacy.read_text() == '{"focus":"old request"}'
+    assert list(legacy.parent.iterdir()) == [legacy]
+
+
+@pytest.mark.parametrize("configured,status", [(True, 401), (False, 503)])
+def test_unauthenticated_kick_cannot_file_any_request(tmp_path, monkeypatch, configured, status):
+    monkeypatch.setattr(mcp_server, "OPERATOR_KICK_FILE", tmp_path / "KICK")
+    monkeypatch.setattr(mcp_server, "AUTH_KEY", "test-mcp-key" if configured else "")
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "kick_orchestrator", "arguments": {"focus": "review"}}}).encode()
+    actual, _, _ = mcp_server.handle_http("POST", body, headers={"Authorization": "Bearer wrong"})
+    assert actual == status
+    result, error = mcp_server.call_tool("kick_orchestrator", {"focus": "review"})
+    assert error and "authenticated operator access" in result
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_pending_kicks_reports_only_operator_request(tmp_path, monkeypatch):
+    kick = tmp_path / "KICK"
+    kick.write_text("review yaw")
+    monkeypatch.setattr(status_server, "KICK_FILE", kick)
+    assert status_server.pending_kicks() == {"operator": "review yaw"}

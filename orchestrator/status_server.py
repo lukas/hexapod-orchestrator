@@ -286,26 +286,15 @@ def recent_cycle_logs(n: int = 10) -> list[dict]:
     return out
 
 
-# Pending kick files: the operator KICK focus note (HERE/KICK, consumed
-# by the watcher within ~2 s of its next wake) and the advisory MCP
-# kick queue. Mirrors watch_loop.KICK / mcp_server.KICK_DIR.
+# Pending operator focus note, shared with watch_loop.KICK.
 KICK_FILE = HERE / "KICK"
-MCP_KICK_DIR = pathlib.Path(
-    os.environ.get("MCP_KICK_DIR")
-    or ("/workspace/llm_kicks" if pathlib.Path("/workspace").is_dir()
-        else PROTO / "logs" / "llm_kicks"))
 
 
 def pending_kicks() -> dict:
-    out = {"operator": "", "advisory": []}
+    out = {"operator": ""}
     try:
         if KICK_FILE.exists():
             out["operator"] = KICK_FILE.read_text(errors="replace")[:800]
-    except OSError:
-        pass
-    try:
-        out["advisory"] = sorted(
-            p.name for p in MCP_KICK_DIR.glob("kick_*.json"))
     except OSError:
         pass
     return out
@@ -1781,9 +1770,8 @@ def render(base: str = "") -> str:
     ]:
         h.append(f"<div class='card'><div class='n'>{n}</div>"
                  f"<div class='l'>{l}</div></div>")
-    kicks = f.get("kicks", {"operator": "", "advisory": []})
-    n_kicks = ((1 if kicks.get("operator") else 0)
-               + len(kicks.get("advisory", [])))
+    kicks = f.get("kicks", {"operator": ""})
+    n_kicks = 1 if kicks.get("operator") else 0
     if n_kicks:
         h.append(f"<div class='card' style='border-color:#9e6a03'>"
                  f"<div class='n'>{n_kicks}</div>"
@@ -1916,9 +1904,6 @@ def render(base: str = "") -> str:
         if kicks.get("operator"):
             h.append(f"<pre style='margin:6px 0 0'>operator KICK:\n"
                      f"{esc(kicks['operator'])}</pre>")
-        if kicks.get("advisory"):
-            h.append(f"<div class='dim mono'>advisory queue: "
-                     f"{esc(', '.join(kicks['advisory'][:8]))}</div>")
         h.append("</div>")
     running_rows = [c for c in f.get("cycle_logs", [])
                     if c["state"] == "running"]

@@ -115,7 +115,6 @@ def _one_iteration(monkeypatch, tmp_path, *, active=(), cap=99, fail_spawn=False
                         lambda: run_states if run_states is not None
                         else ({"cw-scratch-running"}, set()))
     monkeypatch.setattr(watch, "maybe_autorestart_on_new_code", lambda: False)
-    monkeypatch.setattr(watch, "pending_mcp_kicks", lambda: [])
     # Hermetic default: the mechanical parked-fleet check reads the REAL
     # controller blocker file / cycles.json / ops.sh board — never in tests.
     monkeypatch.setattr(watch, "idle_kick_suppressed", lambda: suppressed)
@@ -552,3 +551,58 @@ def test_digin_escalation_ignores_names_not_in_ledger(state_ledger):
             "DIG-IN: cw-totally-made-up-run — bogus\n")
         watch.reap_cycles([cycle], set())
         spy.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked", [None, "pause", "daily-cap", "overflow-cap"])
+def test_operator_kick_preserves_dispatch_holds_and_budget(tmp_path, monkeypatch, blocked):
+    kick = tmp_path / "KICK"
+    kick.write_text("review yaw")
+    if blocked == "pause":
+        (tmp_path / "PAUSE").touch()
+    monkeypatch.setattr(watch, "check_pending_evals", lambda: ([], 0))
+    monkeypatch.setattr(watch, "kick_overflow_slots", lambda: 2)
+    active = ([_active(f"triage-{i}") for i in range(watch.MAX_CONCURRENT_CYCLES + 2)]
+              if blocked == "overflow-cap" else [])
+    calls = _one_iteration(monkeypatch, tmp_path, active=active,
+                           cap=0 if blocked == "daily-cap" else 99)
+    if blocked:
+        assert calls == []
+        assert kick.read_text() == "review yaw"
+    else:
+        assert len(calls) == 1
+        assert calls[0][1]["label_override"] == "operator-kick"
+        assert calls[0][1]["model"] == watch.AGENT_MODEL_DEEP
+        assert "review yaw" in calls[0][1]["extra_prompt"]
+        assert not kick.exists()
+
+
+def test_legacy_kick_files_are_neither_dispatched_nor_consumed(tmp_path, monkeypatch):
+    queue = tmp_path / "llm_kicks"
+    queue.mkdir()
+    files = [queue / "kick_old.json", tmp_path / "llm_kick.json"]
+    for path in files:
+        path.write_text('{"focus":"retired request"}')
+    monkeypatch.setenv("MCP_KICK_DIR", str(queue))
+    monkeypatch.setenv("MCP_KICK_FILE", str(files[1]))
+    monkeypatch.setattr(watch, "check_pending_evals", lambda: ([], 0))
+    assert _one_iteration(monkeypatch, tmp_path) == []
+    for path in files:
+        assert path.read_text() == '{"focus":"retired request"}'
+
+
+@pytest.mark.parametrize("already_pending", [False, True])
+def test_kick_sleep_wakes_for_new_request_without_busy_loop(tmp_path, monkeypatch, already_pending):
+    kick = tmp_path / "KICK"
+    monkeypatch.setattr(watch, "KICK", kick)
+    if already_pending:
+        kick.touch()
+    elapsed = [0.0]
+    monkeypatch.setattr(watch.time, "time", lambda: elapsed[0])
+
+    def sleep(seconds):
+        elapsed[0] += seconds
+        kick.touch()
+
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    watch.sleep_poll(10)
+    assert elapsed[0] == (10 if already_pending else watch.KICK_WAKE_S)
