@@ -584,6 +584,11 @@ def test_legacy_kick_files_are_neither_dispatched_nor_consumed(tmp_path, monkeyp
         path.write_text('{"focus":"retired request"}')
     monkeypatch.setenv("MCP_KICK_DIR", str(queue))
     monkeypatch.setenv("MCP_KICK_FILE", str(files[1]))
+    # Legacy paths were resolved at import time. Import after setting them
+    # so this regression would actually dispatch/consume files before retirement.
+    configured_watch = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(configured_watch)
+    monkeypatch.setitem(globals(), "watch", configured_watch)
     monkeypatch.setattr(watch, "check_pending_evals", lambda: ([], 0))
     assert _one_iteration(monkeypatch, tmp_path) == []
     for path in files:
