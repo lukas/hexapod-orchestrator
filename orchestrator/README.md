@@ -125,9 +125,12 @@ fresh request for operator authorization.
   mode made client-side safety layers block feedback), so
   `kick_orchestrator` files the TRUSTED operator `KICK` (deep-model
   session that does what the focus note asks, same as `ops.sh
-  cycle`). The `/workspace/llm_kicks/` advisory queue remains only to
-  drain pre-gate entries: one triage-model session per request in the
-  kick overflow pool, each counted in the daily budget.
+  cycle`). All kick dispatch uses that authenticated operator lane and
+  remains subject to PAUSE, the kick overflow pool and the daily budget.
+  The pre-authentication `/workspace/llm_kicks/kick_*.json` queue and
+  `/workspace/llm_kick.json` single-file trigger are retired. Existing files
+  are left untouched and never replayed; inspect/archive them manually if
+  needed. Clients must use authenticated `kick_orchestrator` or `ops.sh cycle`.
 - **Save feedback on a run via MCP:** call
   `submit_run_feedback(run, feedback, topic?, author?)`. The run name is
   validated against `experiments.json`, then the JSON note is stored

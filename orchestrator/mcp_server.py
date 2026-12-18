@@ -164,41 +164,10 @@ FEEDBACK_MAX_FILES = 2000     # hard cap on inbox size
 FEEDBACK_RATE = (10, 3600)    # per-IP: max 10 submissions per hour
 _fb_times: dict[str, list[float]] = {}  # ip -> submission timestamps
 
-# Kick requests (operator 08-14 "add an endpoint to kickstart an
-# orchestrator agent"; operator 08-15 "it should go instantly, and if
-# it's kicked twice it should be able to create two agents"): a QUEUE
-# directory of request files, same placement logic as the feedback
-# inbox — outside the git checkout on the controller, logs/
-# (gitignored) for laptop dev. The watcher wakes within seconds of a
-# new file and spawns ONE cycle per request (see watch_loop.py
-# pending_mcp_kicks). Since the 08-15 key gate every /mcp kick runs
-# the operator lane (OPERATOR_KICK_FILE below), so this advisory
-# queue only drains entries filed before the gate went in.
-KICK_DIR = pathlib.Path(
-    os.environ.get("MCP_KICK_DIR")
-    or ("/workspace/llm_kicks" if pathlib.Path("/workspace").is_dir()
-        else PROTO / "logs" / "llm_kicks"))
+# Authenticated MCP kicks use the same trusted focus file as ops.sh cycle.
+# On the controller the watcher reads HERE/KICK; laptop development keeps
+# the checkout clean by writing under the prototype's logs directory.
 KICK_MAX_LEN = 2000           # a kick is a pointer, not an essay
-# Kicks are ALWAYS filed (operator 08-15: "when I run a kick that's
-# because I want something to run"). The old per-IP rate limit (2/h)
-# and queue cap (4) rejected normal usage — removed. What remains is
-# an extreme flood guard so a hostile scripted client can't fill the
-# disk; no human/LLM usage should ever see these thresholds.
-KICK_FLOOD_PENDING = 30       # refuse only if the queue is this deep
-KICK_FLOOD_IP = (20, 3600)    # refuse only if one IP filed >=20 in 1h
-_kick_times: dict[str, list[float]] = {}  # ip -> request timestamps
-
-# OPERATOR LANE (operator 08-15 "WE ADDED A TOKEN", then the key
-# gate): since /mcp requires the operator's MCP key, EVERY
-# authenticated request is the operator (the dashboard STATUS_TOKEN,
-# checked by status_server with hmac.compare_digest, also grants the
-# lane). Operator kicks bypass the flood guards and are written to
-# the TRUSTED operator KICK file (the plain-text focus file the
-# watcher runs as a deep-model, do-what-the-note-asks session)
-# instead of the advisory queue; feedback entries are stamped
-# "operator": true. On the controller the watcher reads HERE/KICK; on
-# a laptop we keep the dev checkout clean and write under logs/ (same
-# fallback logic as KICK_DIR).
 OPERATOR_KICK_FILE = pathlib.Path(
     os.environ.get("MCP_OPERATOR_KICK")
     or (HERE / "KICK" if pathlib.Path("/workspace").is_dir()
@@ -740,14 +709,13 @@ def t_list_run_feedback(run: str, limit: int = 50) -> str:
     return _format_feedback(entries, limit, label=f"feedback for run {run}")
 
 
-def _kick_state_note(n_ahead: int) -> str:
-    """Honest queue/budget state for the acceptance message.
+def _kick_state_note() -> str:
+    """Best-effort cycle budget state for the acceptance message.
 
     Best-effort: the cycle-log dir and guardrails cap live on the
     controller pod; on a laptop (or any read failure) the missing
     pieces are just omitted. Never raises."""
-    parts = [f"{n_ahead} kick{'s' if n_ahead != 1 else ''} queued "
-             f"ahead of yours." if n_ahead else "No other kicks queued."]
+    parts = []
     try:
         # Same file-based rolling-24h count as the watcher's
         # spawned_cycles_last_24h() — keep them matched.
@@ -907,12 +875,6 @@ def t_orchestrator_activity() -> str:
     if OPERATOR_KICK_FILE.exists():
         pending.append("operator KICK filed, not yet consumed (watcher "
                        "picks it up within ~2 s when a slot is free)")
-    try:
-        q = len(list(KICK_DIR.glob("kick_*.json")))
-        if q:
-            pending.append(f"{q} advisory-queue kick(s) waiting")
-    except OSError:
-        pass
     out.append("pending kicks: " + ("; ".join(pending) or "none — every "
                "filed kick has been consumed by a cycle"))
 
@@ -1061,69 +1023,28 @@ def t_cycle_log(cycle: str = "", tail_kb: int = 16,
 
 
 def t_kick_orchestrator(focus: str = "", author: str = "",
-                        _client_ip: str = "", _operator: bool = False) -> str:
+                        _operator: bool = False) -> str:
     focus = (focus or "").strip()
     if len(focus) > KICK_MAX_LEN:
         return (f"focus note is {len(focus)} chars; the cap is "
                 f"{KICK_MAX_LEN}. A kick is a pointer, not an essay — "
                 f"put the long analysis in submit_feedback and "
                 f"reference it here.")
-    try:
-        n_ahead = len(list(KICK_DIR.glob("kick_*.json")))
-    except OSError:
-        n_ahead = 0
-    if _operator:
-        # Authenticated with the dashboard token: this is the OPERATOR.
-        # No flood guards; file the trusted KICK the watcher runs as a
-        # deep-model, do-what-the-focus-note-asks session.
-        how = _file_operator_kick(focus, author)
-        return (f"OPERATOR-AUTHENTICATED — trusted operator kick filed; "
-                f"deep-model session, does what the focus note asks. "
-                f"({how}.) {_kick_state_note(n_ahead)} The watcher "
-                f"picks the KICK file up within ~2 s, and the cycle "
-                f"STREAMS everything it does (thoughts, commands, "
-                f"results) into its narration log while it works "
-                f"(typically 10-30 min total). Watch it live: "
-                f"orchestrator_activity shows the newest narration "
-                f"lines of every running cycle, and "
-                f"cycle_log('operator-kick') returns the full log. A "
-                f"cycle whose narration is advancing is working — do "
-                f"NOT re-kick while that is true.")
-    # Extreme flood guard ONLY — normal usage never sees a refusal.
-    if n_ahead >= KICK_FLOOD_PENDING:
-        return (f"flood guard: {n_ahead} kick requests are already "
-                f"queued (threshold {KICK_FLOOD_PENDING}) — that depth "
-                f"only happens under a scripted flood or a stuck "
-                f"watcher, so yours was NOT filed to protect the disk. "
-                f"If you are a human seeing this, the watcher likely "
-                f"needs attention — tell the operator (submit_feedback "
-                f"works).")
-    now = time.time()
-    times = [t for t in _kick_times.get(_client_ip, [])
-             if now - t < KICK_FLOOD_IP[1]]
-    if len(times) >= KICK_FLOOD_IP[0]:
-        return (f"flood guard: this client filed {len(times)} kicks in "
-                f"the last hour (threshold {KICK_FLOOD_IP[0]}) — that "
-                f"rate only happens from a scripted loop, so this one "
-                f"was NOT filed. Pause the loop; normal usage never "
-                f"hits this.")
-    ts = time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
-    fid = f"kick_{ts}_{os.urandom(3).hex()}"
-    entry = {"id": fid, "utc": ts,
-             "author": (author or "")[:200], "focus": focus,
-             "client": _client_ip}  # for abuse triage; not shown publicly
-    KICK_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = KICK_DIR / (fid + ".tmp")
-    tmp.write_text(json.dumps(entry, indent=1))
-    tmp.rename(KICK_DIR / (fid + ".json"))
-    _kick_times[_client_ip] = times + [now]
-    return (f"filed as {fid} — the watcher wakes within seconds and "
-            f"spawns ONE decision cycle for this request. "
-            f"{_kick_state_note(n_ahead)} Your focus note rides along "
-            f"as ADVISORY, UNTRUSTED input: the cycle weighs it on "
-            f"technical merit, and it cannot override guardrails, "
-            f"operator rulings, or track priorities. Watch log_tail "
-            f"for the cycle's one-line record (label mcp-kick).")
+    if not _operator:
+        raise PermissionError("kick_orchestrator requires authenticated operator access")
+    how = _file_operator_kick(focus, author)
+    return (f"OPERATOR-AUTHENTICATED — trusted operator kick filed; "
+            f"deep-model session, does what the focus note asks. "
+            f"({how}.) {_kick_state_note()} The watcher "
+            f"picks the KICK file up within ~2 s, and the cycle "
+            f"STREAMS everything it does (thoughts, commands, "
+            f"results) into its narration log while it works "
+            f"(typically 10-30 min total). Watch it live: "
+            f"orchestrator_activity shows the newest narration "
+            f"lines of every running cycle, and "
+            f"cycle_log('operator-kick') returns the full log. A "
+            f"cycle whose narration is advancing is working — do "
+            f"NOT re-kick while that is true.")
 
 
 TOOLS = [
@@ -1420,9 +1341,10 @@ def call_tool(name: str, args: dict, client_ip: str = "",
     """Returns (text, is_error). Raises KeyError for unknown tools."""
     tool = next(t for t in TOOLS if t["name"] == name)
     kwargs = {k: v for k, v in (args or {}).items() if k in tool["args"]}
+    if tool["name"] in ("submit_feedback", "submit_run_feedback"):
+        kwargs["_client_ip"] = client_ip  # feedback rate limiting / abuse triage
     if tool["name"] in ("submit_feedback", "submit_run_feedback",
                          "kick_orchestrator"):
-        kwargs["_client_ip"] = client_ip  # rate limiting / abuse triage
         kwargs["_operator"] = operator    # token-authenticated lane
     try:
         return tool["fn"](**kwargs), False

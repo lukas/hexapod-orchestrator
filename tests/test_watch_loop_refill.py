@@ -33,17 +33,15 @@ def _active(label):
     return {"label": label, "runs": {"cw-unrelated-finished-run"}}
 
 
-def test_partial_idle_can_refill_alongside_unrelated_triage():
-    active = [_active("cw-unrelated-finished-run")]
-    assert not watch.has_refill_owner(active)
-    assert watch.partial_refill_trigger(_capacity(), active)
-
-
-@pytest.mark.parametrize("label", ["partial-refill", "operator-kick", "evalready"])
-def test_active_refill_owner_prevents_duplicate_cycle(label):
+@pytest.mark.parametrize("label", [
+    "cw-unrelated-finished-run", "partial-refill", "operator-kick", "evalready",
+])
+def test_any_active_cycle_owns_refill_until_it_exits(label):
     active = [_active(label)]
     assert watch.has_refill_owner(active)
     assert watch.partial_refill_trigger(_capacity(), active) is None
+    assert not watch.has_refill_owner([])
+    assert watch.partial_refill_trigger(_capacity(), [])
 
 
 def test_nonempty_backlog_belongs_to_mechanical_drain():
@@ -115,7 +113,6 @@ def _one_iteration(monkeypatch, tmp_path, *, active=(), cap=99, fail_spawn=False
                         lambda: run_states if run_states is not None
                         else ({"cw-scratch-running"}, set()))
     monkeypatch.setattr(watch, "maybe_autorestart_on_new_code", lambda: False)
-    monkeypatch.setattr(watch, "pending_mcp_kicks", lambda: [])
     # Hermetic default: the mechanical parked-fleet check reads the REAL
     # controller blocker file / cycles.json / ops.sh board — never in tests.
     monkeypatch.setattr(watch, "idle_kick_suppressed", lambda: suppressed)
@@ -171,25 +168,28 @@ def test_ready_eval_not_lost_when_dispatch_cannot_complete(
     assert json.loads(path.read_text()) == [ready, waiting]
 
 
-def test_partial_idle_main_loop_obeys_grace_owner_and_no_work_backoff(
+def test_partial_idle_resumes_after_owner_exits_with_grace_and_no_work_backoff(
         tmp_path, monkeypatch):
-    """One continuing trainer must neither mask spare slots nor reset backoff."""
+    """All active cycles defer refill; quiet completions retain the backoff."""
     start = 100_000.0
     clock = [start]
     spawned_at = []
     poll = watch.POLL_S
     grace = watch.PARTIAL_IDLE_GRACE_S
-    owner_leaves_at = start + grace + 3 * poll
-    second_due_at = owner_leaves_at + 2 * grace
+    triage_leaves_at = start + 3 * poll
+    first_due_at = triage_leaves_at + grace
+    refill_leaves_at = first_due_at + 3 * poll
+    second_due_at = refill_leaves_at + 2 * grace
     monkeypatch.setattr(watch.time, "time", lambda: clock[0])
     monkeypatch.setattr(watch, "check_pending_evals", lambda: ([], 0))
 
     def reap(active, processed):
-        if not active:
-            active = [_active("cw-unrelated-finished-run")]
-        # The first refill owner stays active for several polls. It then
-        # exits without executing work; that should retain doubled backoff.
-        if clock[0] >= owner_leaves_at:
+        if clock[0] < triage_leaves_at:
+            return [_active("cw-unrelated-finished-run")], 0, 0
+        active = [c for c in active if c["label"] != "cw-unrelated-finished-run"]
+        # The first refill also owns the board until it exits. It reports
+        # no work, so the next unowned interval must wait twice the grace.
+        if clock[0] >= refill_leaves_at:
             active = [c for c in active if c["label"] != "partial-refill"]
         return active, 0, 0
 
@@ -202,14 +202,13 @@ def test_partial_idle_main_loop_obeys_grace_owner_and_no_work_backoff(
         monkeypatch, tmp_path, reaper=reap, sleep_hook=sleep,
         capacity=_capacity(), after_spawn=lambda: spawned_at.append(clock[0]))
 
-    assert spawned_at == [start + grace, second_due_at]
+    assert spawned_at == [first_due_at, second_due_at]
     assert [kwargs["label_override"] for _, kwargs in calls] == [
         "partial-refill", "partial-refill"]
-    # Both passes preserve the running scratch arm and receive the current
-    # unrelated triage owner, rather than replacing or duplicating either.
+    # Existing training is preserved; neither refill overlaps a cycle owner.
     for args, _ in calls:
         assert args[1] == {"cw-scratch-running"}
-        assert "cw-unrelated-finished-run" in args[3]
+        assert args[3] == set()
 
 
 def test_parked_fleet_suppresses_refill_and_idle_kick(tmp_path, monkeypatch):
@@ -447,23 +446,43 @@ def test_fast_finish_triage_waits_for_core_gate_and_preserves_owners(
         assert calls[0][0][0] == {run}
 
 
-def test_board_fingerprint_stable_and_tracks_ledger_changes(tmp_path, monkeypatch,
-                                                            state_ledger):
-    """The IDLE-refill gate (09-10 meta) holds while the board is
-    byte-identical and re-arms on any ledger/backlog change."""
+def test_board_fingerprint_ignores_verdicts_and_tracks_actionable_changes(
+        tmp_path, monkeypatch, state_ledger):
+    """Verdict-only writes cannot re-arm idle refill; plans, backlog and code can."""
     entries = [{"run": "a", "status": "FINISHED"}]
-    state_ledger(entries)
+    state = state_ledger(entries)
     backlog = tmp_path / "backlog.json"
     backlog.write_text("[]")
     monkeypatch.setattr(watch, "BACKLOG", backlog)
-    fp1 = watch.board_fingerprint()
-    assert fp1 == watch.board_fingerprint()  # stable while unchanged
-    entries[0]["verdict"] = "x"
+    track_plan = state / "rl_docs" / "tracks" / "walk" / "STATUS.md"
+    track_plan.parent.mkdir(parents=True)
+    track_plan.write_text("No next run")
+    truths = state / "CURRENT_TRUTHS.md"
+    truths.write_text("Initial evidence")
+    orch, sim = tmp_path / "orchestrator", tmp_path / "hexapod"
+    monkeypatch.setattr(watch, "ORCH_ROOT", orch)
+    monkeypatch.setattr(watch, "HEXAPOD_REPO", sim)
+    heads = {orch: "orch-before", sim: "sim-before"}
+    monkeypatch.setattr(watch.subprocess, "run", lambda args, **kwargs:
+                        SimpleNamespace(stdout=heads[pathlib.Path(args[2])]))
+
+    initial = watch.board_fingerprint()
+    assert watch.board_fingerprint() == initial
+    entries[0]["verdict"] = "reviewed by the existing triage owner"
     state_ledger(entries)
-    assert watch.board_fingerprint() != fp1  # verdict re-arms refills
-    fp2 = watch.board_fingerprint()
-    backlog.write_text('[{"run": "queued"}]')
-    assert watch.board_fingerprint() != fp2  # backlog add re-arms too
+    assert watch.board_fingerprint() == initial
+
+    changes = [
+        ("backlog", lambda: backlog.write_text('[{"run": "queued"}]')),
+        ("track plan", lambda: track_plan.write_text("Next: investigate yaw drift")),
+        ("accepted evidence", lambda: truths.write_text("New hardware evidence changes the next run")),
+        ("orchestrator code", lambda: heads.update({orch: "orch-after"})),
+        ("trainer code", lambda: heads.update({sim: "sim-after"})),
+    ]
+    for source, change in changes:
+        before = watch.board_fingerprint()
+        change()
+        assert watch.board_fingerprint() != before, source
 
 
 def test_reap_cycles_arms_idle_gate_only_for_idle_refills(tmp_path, monkeypatch):
@@ -552,3 +571,63 @@ def test_digin_escalation_ignores_names_not_in_ledger(state_ledger):
             "DIG-IN: cw-totally-made-up-run — bogus\n")
         watch.reap_cycles([cycle], set())
         spy.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked", [None, "pause", "daily-cap", "overflow-cap"])
+def test_operator_kick_preserves_dispatch_holds_and_budget(tmp_path, monkeypatch, blocked):
+    kick = tmp_path / "KICK"
+    kick.write_text("review yaw")
+    if blocked == "pause":
+        (tmp_path / "PAUSE").touch()
+    monkeypatch.setattr(watch, "check_pending_evals", lambda: ([], 0))
+    monkeypatch.setattr(watch, "kick_overflow_slots", lambda: 2)
+    active = ([_active(f"triage-{i}") for i in range(watch.MAX_CONCURRENT_CYCLES + 2)]
+              if blocked == "overflow-cap" else [])
+    calls = _one_iteration(monkeypatch, tmp_path, active=active,
+                           cap=0 if blocked == "daily-cap" else 99)
+    if blocked:
+        assert calls == []
+        assert kick.read_text() == "review yaw"
+    else:
+        assert len(calls) == 1
+        assert calls[0][1]["label_override"] == "operator-kick"
+        assert calls[0][1]["model"] == watch.AGENT_MODEL_DEEP
+        assert "review yaw" in calls[0][1]["extra_prompt"]
+        assert not kick.exists()
+
+
+def test_legacy_kick_files_are_neither_dispatched_nor_consumed(tmp_path, monkeypatch):
+    queue = tmp_path / "llm_kicks"
+    queue.mkdir()
+    files = [queue / "kick_old.json", tmp_path / "llm_kick.json"]
+    for path in files:
+        path.write_text('{"focus":"retired request"}')
+    monkeypatch.setenv("MCP_KICK_DIR", str(queue))
+    monkeypatch.setenv("MCP_KICK_FILE", str(files[1]))
+    # Legacy paths were resolved at import time. Import after setting them
+    # so this regression would actually dispatch/consume files before retirement.
+    configured_watch = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(configured_watch)
+    monkeypatch.setitem(globals(), "watch", configured_watch)
+    monkeypatch.setattr(watch, "check_pending_evals", lambda: ([], 0))
+    assert _one_iteration(monkeypatch, tmp_path) == []
+    for path in files:
+        assert path.read_text() == '{"focus":"retired request"}'
+
+
+@pytest.mark.parametrize("already_pending", [False, True])
+def test_kick_sleep_wakes_for_new_request_without_busy_loop(tmp_path, monkeypatch, already_pending):
+    kick = tmp_path / "KICK"
+    monkeypatch.setattr(watch, "KICK", kick)
+    if already_pending:
+        kick.touch()
+    elapsed = [0.0]
+    monkeypatch.setattr(watch.time, "time", lambda: elapsed[0])
+
+    def sleep(seconds):
+        elapsed[0] += seconds
+        kick.touch()
+
+    monkeypatch.setattr(watch.time, "sleep", sleep)
+    watch.sleep_poll(10)
+    assert elapsed[0] == (10 if already_pending else watch.KICK_WAKE_S)
